@@ -1,0 +1,33 @@
+from astropy.io import fits
+import matplotlib.pyplot as plt
+import numpy as np
+
+# Загрузка файла
+filename = 'S17950113.FTS'  # замените на ваш файл
+
+with fits.open(filename) as hdul:
+    # Берём данные из первого HDU
+    data = hdul[0].data
+    
+    # Базовая информация
+    print(f"Размер изображения: {data.shape}")
+    print(f"Тип данных: {data.dtype}")
+    print(f"Минимум: {np.min(data)}")
+    print(f"Максимум: {np.max(data)}")
+    print(f"Среднее: {np.mean(data):.2f}")
+    print(f"Стандартное отклонение: {np.std(data):.2f}")
+
+# Отображение
+plt.figure(figsize=(12, 10))
+
+# Отображаем с автоматической растяжкой яркости
+plt.imshow(data, cmap='gray', origin='lower', 
+           vmin=np.percentile(data, 1),   # 1-й персентиль (чтобы убрать выбросы)
+           vmax=np.percentile(data, 99))  # 99-й персентиль
+
+plt.colorbar(label='Яркость (ADU)')
+plt.title(f'Изображение: {filename}')
+plt.xlabel('X (пиксели)')
+plt.ylabel('Y (пиксели)')
+plt.tight_layout()
+plt.show()
