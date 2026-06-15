@@ -1,0 +1,1 @@
+# automation-of-photometry-and-spectrography-processing
