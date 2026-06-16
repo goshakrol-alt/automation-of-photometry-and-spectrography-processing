@@ -1,33 +1,367 @@
+import os
+import glob
+from pathlib import Path
 from astropy.io import fits
-import matplotlib.pyplot as plt
 import numpy as np
+from collections import defaultdict
 
-# Загрузка файла
-filename = 'S17950113.FTS'  # замените на ваш файл
-
-with fits.open(filename) as hdul:
-    # Берём данные из первого HDU
-    data = hdul[0].data
+class DataSorter:
+    def __init__(self, search_dir='.'):
+        self.search_dir = Path(search_dir)
+        self.files = defaultdict(lambda: defaultdict(list))
+        self.stats = {
+            'total_files': 0,
+            'by_type': defaultdict(int),
+            'by_binning': defaultdict(int)
+        }
+        self.master_bias = {}
+        self.master_flat = {}
     
-    # Базовая информация
-    print(f"Размер изображения: {data.shape}")
-    print(f"Тип данных: {data.dtype}")
-    print(f"Минимум: {np.min(data)}")
-    print(f"Максимум: {np.max(data)}")
-    print(f"Среднее: {np.mean(data):.2f}")
-    print(f"Стандартное отклонение: {np.std(data):.2f}")
+    def get_binning(self, header):
+        binning = header.get('BINNING', '').lower().strip()
+        
+        if not binning:
+            imscale = header.get('IMSCALE', '')
+            if imscale:
+                parts = imscale.replace('"', '').split('x')
+                if len(parts) == 2:
+                    try:
+                        scale1, scale2 = float(parts[0]), float(parts[1])
+                        if abs(scale2 / scale1 - 2.0) < 0.1:
+                            return '1x2'
+                        elif abs(scale1 / scale2 - 2.0) < 0.1:
+                            return '2x1'
+                        elif abs(scale1 - scale2) < 0.01:
+                            return '2x2' if scale1 > 0.2 else '1x1'
+                    except:
+                        pass
+        
+        if '1x2' in binning or binning == '1x2':
+            return '1x2'
+        elif '2x2' in binning or binning == '2x2':
+            return '2x2'
+        elif '2x1' in binning or binning == '2x1':
+            return '2x1'
+        elif '1x1' in binning or binning == '1x1':
+            return '1x1'
+        else:
+            pxsize = header.get('PXSIZE', '')
+            if pxsize:
+                parts = pxsize.replace(' ', '').split('x')
+                if len(parts) == 2:
+                    try:
+                        size1, size2 = float(parts[0]), float(parts[1])
+                        if abs(size2 / size1 - 2.0) < 0.1:
+                            return '1x2'
+                        elif abs(size1 / size2 - 2.0) < 0.1:
+                            return '2x1'
+                        elif abs(size1 - size2) < 0.1:
+                            return '2x2'
+                    except:
+                        pass
+            return 'unknown_binning'
+    
+    def is_spectrum(self, header):
+        if 'DISPERSE' in header and header['DISPERSE'].strip():
+            return True
+        if 'MODE' in header and 'Spectra' in header['MODE']:
+            return True
+        if header.get('SLITWID', 0) > 0:
+            return True
+        if 'ORDER' in header:
+            return True
+        return False
+    
+    def classify_file(self, filepath):
+        try:
+            with fits.open(filepath) as hdul:
+                header = hdul[0].header
+                
+                imagetyp = header.get('IMAGETYP', '').lower().strip()
+                obj = header.get('OBJECT', '').lower().strip()
+                
+                if 'bias' in imagetyp:
+                    file_type = 'bias'
+                elif 'flat' in imagetyp or 'field' in imagetyp or 'blankfield' in obj:
+                    file_type = 'flat'
+                elif 'object' in imagetyp or 'science' in imagetyp:
+                    if self.is_spectrum(header):
+                        file_type = 'spectra'
+                    else:
+                        file_type = 'photometry'
+                else:
+                    if 'DISPERSE' in header and header['DISPERSE'].strip():
+                        file_type = 'spectra'
+                    elif 'MODE' in header and 'Spectra' in header['MODE']:
+                        file_type = 'spectra'
+                    elif header.get('SLITWID', 0) > 0:
+                        file_type = 'spectra'
+                    else:
+                        name = Path(filepath).stem.lower()
+                        if 'bias' in name:
+                            file_type = 'bias'
+                        elif 'flat' in name or 'field' in name or 'blankfield' in name:
+                            file_type = 'flat'
+                        elif 'spec' in name or 'spectr' in name:
+                            file_type = 'spectra'
+                        else:
+                            file_type = 'photometry'
+                
+                binning = self.get_binning(header)
+                
+                if file_type == 'flat' and 'blankfield' in obj:
+                    if binning == 'unknown_binning' or binning == '1x2':
+                        shape = hdul[0].data.shape if hdul[0].data is not None else None
+                        if shape and shape[1] < 1500:
+                            binning = '2x2'
+                        else:
+                            binning = '1x2'
+                
+                return file_type, binning
+                
+        except Exception as e:
+            return 'unknown', 'unknown_binning'
+    
+    def sort_files(self, pattern='*.FTS'):
+        files = glob.glob(str(self.search_dir / pattern))
+        files.extend(glob.glob(str(self.search_dir / pattern.lower())))
+        files = sorted(set(files))
+        
+        self.stats['total_files'] = len(files)
+        
+        print(f"Найдено файлов: {len(files)}")
+        
+        for file in files:
+            if 'flat-finder' in file or '.py' in file:
+                continue
+                
+            file_type, binning = self.classify_file(file)
+            
+            if file_type != 'unknown':
+                self.files[file_type][binning].append(file)
+                self.stats['by_type'][file_type] += 1
+                self.stats['by_binning'][binning] += 1
+            else:
+                self.files['unknown']['unknown_binning'].append(file)
+        
+        self.print_statistics()
+        return self.files
+    
+    def print_statistics(self):
+        print(f"\nСтатистика:")
+        
+        for file_type in ['bias', 'flat', 'photometry', 'spectra']:
+            count = 0
+            bins = []
+            for binning in ['1x2', '2x2', '2x1', '1x1', 'unknown_binning']:
+                files = self.files[file_type][binning]
+                if files:
+                    bins.append(f"{binning}:{len(files)}")
+                    count += len(files)
+            if count > 0:
+                print(f"  {file_type}: {count} файлов ({', '.join(bins)})")
+        
+        unknown = len(self.files['unknown']['unknown_binning'])
+        if unknown > 0:
+            print(f"  unknown: {unknown} файлов")
+    
+    def create_master_bias(self, binning='1x2', method='median'):
+        bias_files = self.get_files_by_type('bias', binning)
+        
+        if not bias_files:
+            print(f"Нет bias файлов для разрешения {binning}")
+            return None
+        
+        print(f"\nСоздание superbias для {binning} из {len(bias_files)} файлов...")
+        
+        bias_stack = []
+        for file in bias_files:
+            with fits.open(file) as hdul:
+                bias_stack.append(hdul[0].data.astype(np.float32))
+        
+        bias_stack = np.array(bias_stack)
+        
+        if method == 'median':
+            master_bias = np.median(bias_stack, axis=0)
+        else:
+            master_bias = np.mean(bias_stack, axis=0)
+        
+        self.master_bias[binning] = master_bias
+        
+        output_file = self.search_dir / f'superbias_{binning}.fits'
+        
+        with fits.open(bias_files[0]) as hdul:
+            header = hdul[0].header
+            header['HISTORY'] = f'Superbias created from {len(bias_files)} {binning} bias frames using {method}'
+            header['IMAGETYP'] = 'superbias'
+            
+            fits.writeto(output_file, master_bias.astype(np.float32), header, overwrite=True)
+        
+        print(f"  Superbias сохранён: {output_file}")
+        print(f"  Размер: {master_bias.shape}")
+        print(f"  Медиана: {np.median(master_bias):.2f}")
+        print(f"  Стандартное отклонение: {np.std(master_bias):.2f}")
+        
+        return master_bias
+    
+    def create_master_flat(self, binning='1x2', method='median', clip_limits=(0.3, 1.7)):
+        flat_files = self.get_files_by_type('flat', binning)
+        
+        if not flat_files:
+            print(f"Нет flat файлов для разрешения {binning}")
+            return None
+        
+        if binning not in self.master_bias:
+            print(f"Сначала создайте superbias для {binning}")
+            return None
+        
+        master_bias = self.master_bias[binning]
+        
+        print(f"\nСоздание superflat для {binning} из {len(flat_files)} файлов...")
+        
+        flat_stack = []
+        for file in flat_files:
+            with fits.open(file) as hdul:
+                flat_data = hdul[0].data.astype(np.float32)
+                flat_clean = flat_data - master_bias
+                flat_clean = np.maximum(flat_clean, 0)
+                flat_stack.append(flat_clean)
+        
+        flat_stack = np.array(flat_stack)
+        
+        if method == 'median':
+            master_flat = np.median(flat_stack, axis=0)
+        else:
+            master_flat = np.mean(flat_stack, axis=0)
+        
+        median_flat = np.median(master_flat)
+        if median_flat > 0:
+            master_flat_norm = master_flat / median_flat
+        else:
+            print("  ВНИМАНИЕ: Медиана flat = 0, нормализация пропущена")
+            master_flat_norm = master_flat
+        
+        if clip_limits:
+            min_clip, max_clip = clip_limits
+            old_max = np.max(master_flat_norm)
+            master_flat_norm = np.clip(master_flat_norm, min_clip, max_clip)
+            print(f"  Выбросы ограничены до [{min_clip}, {max_clip}] (было max={old_max:.2f})")
+        
+        self.master_flat[binning] = master_flat_norm
+        
+        output_file = self.search_dir / f'superflat_{binning}.fits'
+        
+        with fits.open(flat_files[0]) as hdul:
+            header = hdul[0].header
+            header['HISTORY'] = f'Superflat created from {len(flat_files)} {binning} flat frames using {method}'
+            header['HISTORY'] = f'Bias subtracted using superbias_{binning}.fits'
+            header['IMAGETYP'] = 'superflat'
+            header['FLATMED'] = median_flat
+            
+            fits.writeto(output_file, master_flat_norm.astype(np.float32), header, overwrite=True)
+        
+        print(f"  Superflat сохранён: {output_file}")
+        print(f"  Размер: {master_flat_norm.shape}")
+        print(f"  Медиана: {np.median(master_flat_norm):.3f}")
+        print(f"  Min: {np.min(master_flat_norm):.3f}")
+        print(f"  Max: {np.max(master_flat_norm):.3f}")
+        print(f"  Стандартное отклонение: {np.std(master_flat_norm):.3f}")
+        
+        return master_flat_norm
+    
+    def create_all_masters(self):
+        print("\n" + "="*50)
+        print("СОЗДАНИЕ MASTER КАДРОВ")
+        print("="*50)
+        
+        for binning in ['1x2', '2x2']:
+            print(f"\n--- {binning} ---")
+            
+            master_bias = self.create_master_bias(binning)
+            
+            if master_bias is not None:
+                self.create_master_flat(binning)
+    
+    def calibrate_file(self, filepath, master_bias, master_flat=None):
+        with fits.open(filepath) as hdul:
+            data = hdul[0].data.astype(np.float32)
+            header = hdul[0].header
+        
+        calibrated = data - master_bias
+        
+        if master_flat is not None:
+            calibrated = calibrated / master_flat
+        
+        return calibrated, header
+    
+    def process_all_scientific(self):
+        print("\n" + "="*50)
+        print("КАЛИБРОВКА НАУЧНЫХ КАДРОВ")
+        print("="*50)
+        
+        spectra_files = self.get_files_by_type('spectra', '1x2')
+        if spectra_files:
+            print(f"\nОбработка спектров (1x2): {len(spectra_files)} файлов")
+            
+            master_bias = self.get_master_bias('1x2')
+            master_flat = self.get_master_flat('1x2')
+            
+            if master_bias is None:
+                print("  ОШИБКА: Нет superbias для 1x2")
+            else:
+                for file in spectra_files:
+                    calibrated, header = self.calibrate_file(file, master_bias, master_flat)
+                    output_file = self.search_dir / f'cal_{Path(file).name}'
+                    fits.writeto(output_file, calibrated.astype(np.float32), header, overwrite=True)
+        
+        photometry_files = self.get_files_by_type('photometry', '2x2')
+        if photometry_files:
+            print(f"\nОбработка фотометрии (2x2): {len(photometry_files)} файлов")
+            
+            master_bias = self.get_master_bias('2x2')
+            master_flat = self.get_master_flat('2x2')
+            
+            if master_bias is None:
+                print("  ОШИБКА: Нет superbias для 2x2")
+            else:
+                for file in photometry_files:
+                    calibrated, header = self.calibrate_file(file, master_bias, master_flat)
+                    output_file = self.search_dir / f'cal_{Path(file).name}'
+                    fits.writeto(output_file, calibrated.astype(np.float32), header, overwrite=True)
+        
+        print(f"\nВсего откалибровано: {len(spectra_files) + len(photometry_files)} файлов")
+    
+    def get_master_bias(self, binning='1x2'):
+        return self.master_bias.get(binning)
+    
+    def get_master_flat(self, binning='1x2'):
+        return self.master_flat.get(binning)
+    
+    def get_files_by_type(self, file_type, binning=None):
+        if binning:
+            return self.files[file_type].get(binning, [])
+        else:
+            result = []
+            for bin in self.files[file_type]:
+                result.extend(self.files[file_type][bin])
+            return result
+    
+    def get_summary(self):
+        summary = {}
+        for file_type in self.files:
+            if file_type != 'unknown':
+                summary[file_type] = {}
+                for binning in self.files[file_type]:
+                    count = len(self.files[file_type][binning])
+                    if count > 0:
+                        summary[file_type][binning] = count
+        return summary
+    
+    def get_stats(self):
+        return dict(self.stats)
 
-# Отображение
-plt.figure(figsize=(12, 10))
-
-# Отображаем с автоматической растяжкой яркости
-plt.imshow(data, cmap='gray', origin='lower', 
-           vmin=np.percentile(data, 1),   # 1-й персентиль (чтобы убрать выбросы)
-           vmax=np.percentile(data, 99))  # 99-й персентиль
-
-plt.colorbar(label='Яркость (ADU)')
-plt.title(f'Изображение: {filename}')
-plt.xlabel('X (пиксели)')
-plt.ylabel('Y (пиксели)')
-plt.tight_layout()
-plt.show()
+if __name__ == "__main__":
+    sorter = DataSorter(search_dir='.')
+    sorted_files = sorter.sort_files(pattern='*.FTS')
+    sorter.create_all_masters()
+    sorter.process_all_scientific()
